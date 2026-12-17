@@ -1,0 +1,154 @@
+name: Build and publish image
+
+# Three ways to publish:
+#   1. Push a tag naming the versions: `git tag v2.11.9-cf0.2.4 && git push origin v2.11.9-cf0.2.4`
+#      (Caddy 2.11.9 with caddy-dns/cloudflare v0.2.4). A further suffix marks a rebuild of the same
+#      versions: v2.11.9-cf0.2.4-1.
+#   2. Automatically: every 6 hours this checks the latest Caddy release and the latest caddy-dns/cloudflare
+#      tag. When that combination has no git tag here yet, it builds and publishes the image and then
+#      creates the tag. The tag is created with the built-in token, which does not start a second run.
+#   3. Manually: Actions > Build and publish image > Run workflow (leave both versions empty for the
+#      latest of each, or give them without the leading "v", e.g. 2.11.9 and 0.2.4).
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+-cf[0-9]+.[0-9]+.[0-9]+*"]
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      caddy_version:
+        description: "Caddy version without the leading v, e.g. 2.11.9 (empty: latest release)"
+        required: false
+        default: ""
+      plugin_version:
+        description: "caddy-dns/cloudflare version without the leading v, e.g. 0.2.4 (empty: latest tag)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # create the version tag after an automatic build
+  packages: write
+
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/wkulhanek/caddy
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out versions
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          IN_CADDY: ${{ inputs.caddy_version }}
+          IN_PLUGIN: ${{ inputs.plugin_version }}
+        run: |
+          set -euo pipefail
+          build=true
+          if [ "$EVENT" = push ]; then
+            # v<caddy>-cf<plugin>[-N]
+            re='^v([0-9]+\.[0-9]+\.[0-9]+)-cf([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.]+)?$'
+            if ! [[ "$GITHUB_REF_NAME" =~ $re ]]; then
+              echo "::error::unexpected tag '$GITHUB_REF_NAME'"; exit 1
+            fi
+            caddy="${BASH_REMATCH[1]}"; plugin="${BASH_REMATCH[2]}"; tag="$GITHUB_REF_NAME"
+          else
+            caddy="${IN_CADDY:-$(gh api repos/caddyserver/caddy/releases/latest --jq '.tag_name | ltrimstr("v")')}"
+            # The tags API is not sorted by version, so pick the highest x.y.z numerically.
+            plugin="${IN_PLUGIN:-$(gh api 'repos/caddy-dns/cloudflare/tags?per_page=100' --jq '[.[].name | ltrimstr("v") | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(split(".") | map(tonumber)) | last')}"
+            tag="v${caddy}-cf${plugin}"
+          fi
+          for x in "$caddy" "$plugin"; do
+            if ! [[ "$x" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::unexpected version '$x'"; exit 1
+            fi
+          done
+          if [ "$EVENT" = schedule ]; then
+            # Nothing to do when this combination was already built (its git tag exists here).
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "${tag} is already built"; build=false
+            fi
+          fi
+          {
+            echo "tag=${tag}"
+            echo "caddy=${caddy}"
+            echo "plugin=${plugin}"
+            echo "build=${build}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to ghcr.io
+        if: steps.v.outputs.build == 'true'
+        run: podman login "$REGISTRY" -u "${{ github.actor }}" --password-stdin <<<"${{ secrets.GITHUB_TOKEN }}"
+
+      # xcaddy always runs on the build host and cross-compiles, so arm64 needs no QEMU emulation.
+      - name: Build image (linux/amd64 + linux/arm64)
+        if: steps.v.outputs.build == 'true'
+        run: |
+          podman build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg "CADDY_RELEASE=${{ steps.v.outputs.caddy }}" \
+            --build-arg "CLOUDFLARE_PLUGIN_VERSION=${{ steps.v.outputs.plugin }}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=${{ steps.v.outputs.tag }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --manifest localhost/caddy:build .
+
+      # The amd64 variant runs natively on the runner: check that the binary really contains the module,
+      # that its version is the requested one, and that a Caddyfile using the module validates.
+      - name: Smoke test
+        if: steps.v.outputs.build == 'true'
+        env:
+          CADDY: ${{ steps.v.outputs.caddy }}
+        run: |
+          set -euo pipefail
+          # The module rejects tokens that are not 40 characters of [A-Za-z0-9_-], so use a well-formed dummy.
+          run() { podman run --rm --platform linux/amd64 -e CLOUDFLARE_API_TOKEN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$@"; }
+          run localhost/caddy:build caddy list-modules | grep -x 'dns.providers.cloudflare'
+          run localhost/caddy:build caddy version | grep -F "v${CADDY}"
+          cf="$(mktemp)"
+          cat > "$cf" <<'EOF'
+          {
+            acme_dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+          }
+          *.example.test {
+            tls {
+              dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+              resolvers 1.1.1.1
+            }
+            respond "ok"
+          }
+          EOF
+          run -v "$cf:/etc/caddy/Caddyfile:ro,Z" localhost/caddy:build \
+            caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Push to ghcr.io
+        if: steps.v.outputs.build == 'true'
+        run: |
+          # <caddy>-cf<plugin> pins both; <caddy> and latest move with the newest build.
+          for t in "${{ steps.v.outputs.caddy }}-cf${{ steps.v.outputs.plugin }}" \
+                   "${{ steps.v.outputs.caddy }}" latest; do
+            podman manifest push --all localhost/caddy:build "docker://${IMAGE}:${t}"
+          done
+
+      # Record the build in git so the next scheduled check sees it. A tag created through the API with
+      # the built-in token does not trigger this workflow again.
+      - name: Tag the repository
+        if: steps.v.outputs.build == 'true' && github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+            echo "tag ${{ steps.v.outputs.tag }} already exists"
+          else
+            gh api "repos/${{ github.repository }}/git/refs" \
+              -f "ref=refs/tags/${{ steps.v.outputs.tag }}" -f "sha=${{ github.sha }}"
+          fi

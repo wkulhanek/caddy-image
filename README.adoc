@@ -1,0 +1,170 @@
+= caddy-image
+:toc: left
+:toclevels: 3
+:source-highlighter: rouge
+:icons: font
+
+https://caddyserver.com[Caddy] with the https://github.com/caddy-dns/cloudflare[caddy-dns/cloudflare] module, built from the official `docker.io/library/caddy` images and run with Podman.
+
+The module lets Caddy obtain certificates with the ACME DNS-01 challenge through the Cloudflare API. That makes wildcard certificates (such as `*.int.example.com`) possible for names that exist only on a private network, with nothing exposed to the internet.
+
+[cols="2,3"]
+|===
+|Image |Purpose
+
+|`ghcr.io/wkulhanek/caddy`
+|Caddy plus `dns.providers.cloudflare`. Otherwise identical to the official image: `/etc/caddy/Caddyfile`, state in `/data` and `/config`, ports 80, 443 and 2019.
+|===
+
+The image is a multi-arch manifest (`linux/amd64` and `linux/arm64`).
+
+== Tags
+
+[cols="2,3"]
+|===
+|Tag |Meaning
+
+|`2.11.9-cf0.2.4`
+|Exact pin: Caddy 2.11.9 with caddy-dns/cloudflare v0.2.4. Use this in deployments.
+
+|`2.11.9`
+|Newest build for that Caddy release.
+
+|`latest`
+|Newest build. For trying things by hand, not for deployments.
+|===
+
+== Using it
+
+A Caddyfile with one wildcard site and a DNS-01 certificate:
+
+[source,caddyfile]
+----
+*.int.example.com {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1
+	}
+
+	@music host music.int.example.com
+	handle @music {
+		reverse_proxy nas.example.internal:4533
+	}
+
+	handle {
+		abort
+	}
+}
+----
+
+* The Cloudflare API token needs `Zone:Read` and `DNS:Edit` for the zone. Pass it as an environment variable, for a Quadlet as a Podman secret (`Secret=caddy-cloudflare-token,type=env,target=CLOUDFLARE_API_TOKEN`), never inside the Caddyfile.
+* `resolvers 1.1.1.1` makes Caddy check the challenge record against a public resolver. Without it Caddy asks the system resolver, which on a LAN with split DNS may answer differently.
+* Keep `/data` on a persistent volume. It holds the ACME account and the certificates, and losing it means re-issuing, which counts against Let's Encrypt rate limits.
+* While testing, use the Let's Encrypt staging CA (`acme_ca https://acme-staging-v02.api.letsencrypt.org/directory` in the global options) so failures do not use up the rate limits.
+
+A minimal Quadlet (`/etc/containers/systemd/caddy.container`):
+
+[source,ini]
+----
+[Unit]
+Description=Caddy reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/wkulhanek/caddy:2.11.9-cf0.2.4
+PublishPort=80:80
+PublishPort=443:443
+Volume=/var/containers/caddy/data:/data:Z
+Volume=/var/containers/caddy/config:/config:Z
+Volume=/etc/caddy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+Secret=caddy-cloudflare-token,type=env,target=CLOUDFLARE_API_TOKEN
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+----
+
+Create the secret once with `printf '%s' "$TOKEN" | sudo podman secret create caddy-cloudflare-token -`.
+
+== Repository layout
+
+[source]
+----
+Containerfile                  Multi-stage build: xcaddy with the module, copied onto the official image
+.github/workflows/build.yml    Builds, smoke-tests and publishes the image
+----
+
+== Design
+
+* The first stage runs the official `caddy:<version>-builder` image on the build host and cross-compiles with `xcaddy`, so building `arm64` needs no emulation.
+* The final stage is the official `caddy:<version>` image with only `/usr/bin/caddy` replaced. Everything else (user, volumes, ports, default config) stays as upstream defines it.
+* Both versions are pinned with build arguments: `CADDY_RELEASE` and `CLOUDFLARE_PLUGIN_VERSION`, without a leading `v`. The Caddy argument is not called `CADDY_VERSION` because the official builder image sets an environment variable of that name, which overrides a build argument.
+* The licenses of Caddy and of the module (both Apache-2.0) are included in the image at `/usr/share/licenses/`.
+
+== Building locally
+
+[source,bash]
+----
+podman build -t localhost/caddy:latest .
+podman run --rm localhost/caddy:latest caddy list-modules | grep dns.providers.cloudflare
+----
+
+Multi-arch manifest:
+
+[source,bash]
+----
+podman build --platform linux/amd64,linux/arm64 --manifest localhost/caddy:latest .
+----
+
+Other versions:
+
+[source,bash]
+----
+podman build --build-arg CADDY_RELEASE=2.11.9 --build-arg CLOUDFLARE_PLUGIN_VERSION=0.2.4 -t localhost/caddy:latest .
+----
+
+== Releases and CI
+
+The GitHub Action in `.github/workflows/build.yml` publishes the image in three ways:
+
+* *Automatically.* Every 6 hours it looks up the latest Caddy release and the highest `caddy-dns/cloudflare` tag. If this repository has no git tag for that combination yet, it builds and publishes the image and then creates the tag (`v<caddy>-cf<plugin>`). Otherwise it does nothing.
+* *By hand, from the Actions tab* (`Run workflow`). Leave both versions empty for the latest of each, or enter them without the leading `v`. This builds even if the tag already exists.
+* *By pushing a tag* named `v<caddy>-cf<plugin>`:
++
+[source,bash]
+----
+git tag v2.11.9-cf0.2.4
+git push origin v2.11.9-cf0.2.4
+----
++
+A further suffix marks a rebuild of the same versions, for example `v2.11.9-cf0.2.4-1`.
+
+Every build is smoke-tested before it is pushed: the binary must contain `dns.providers.cloudflare`, report the requested Caddy version, and validate a Caddyfile that uses the module. The workflow authenticates to ghcr.io with the built-in `GITHUB_TOKEN` (`packages: write`). No secrets need to be configured. The image carries OCI labels for the source repository, the version and the commit.
+
+NOTE: GitHub disables scheduled workflows in a repository with no activity for 60 days. New releases create a tag here, which counts as activity, but after a long quiet period re-enable the workflow in the Actions tab.
+
+Packages published to ghcr.io start as private. Make the package public in its settings (the first publish creates it) if hosts should pull the image without logging in. Also link it to this repository there if it was not linked automatically.
+
+== Troubleshooting
+
+`API token '...' appears invalid`::
+The Cloudflare module checks the token format (40 characters, `A-Z a-z 0-9 _ -`). Check that the environment variable is set and is not wrapped in quotes or braces.
+
+Certificate issuance hangs or times out::
+DNS propagation can take a minute. Check that `resolvers 1.1.1.1` is set and that the token has `DNS:Edit` for the zone. `podman logs caddy` shows each ACME step.
+
+`unauthorized` when pulling the image::
+The package is private. Make it public or run `podman login ghcr.io`.
+
+== License
+
+This repository (Containerfile, workflow and documentation) is licensed under the Apache License 2.0, see `LICENSE`.
+
+The image redistributes Caddy and the caddy-dns/cloudflare module, both Apache-2.0. Their license texts are included in the image under `/usr/share/licenses/`. The official Caddy base image carries its own licenses.
+
+== Status
+
+Verified locally: the image builds natively and as a `linux/amd64` + `linux/arm64` manifest, contains `dns.providers.cloudflare` and reports Caddy v2.11.9, and a Caddyfile using the module validates. Not yet verified: the GitHub Action run, and a real DNS-01 issuance against Cloudflare.
